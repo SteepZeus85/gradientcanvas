@@ -1007,8 +1007,10 @@ void CanvasWidget::OnFrame()
             double       write_ms = engine->LastOutputMs();
             unsigned int dropped  = engine->DroppedFrames();
             fps_label->setText(QString("%1 fps").arg(measured, 0, 'f', 0));
-            fps_label->setToolTip(tr("Last device write: %1 ms\nFrames skipped because hardware was busy: %2")
-                                  .arg(write_ms, 0, 'f', 1).arg(dropped));
+            fps_label->setToolTip(tr("Last device write: %1 ms\nFrames skipped because hardware was busy: %2\n"
+                                     "Echo timeouts: %3 (devices with flow control off: %4)")
+                                  .arg(write_ms, 0, 'f', 1).arg(dropped)
+                                  .arg(engine->EchoTimeouts()).arg(engine->FlowControlOff()));
         }
         else
         {
