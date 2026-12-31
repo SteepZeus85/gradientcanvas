@@ -1,0 +1,16 @@
+# OpenRGB source (headers), cloned locally
+OpenRGB/
+
+# Build output
+build/
+*.o
+*.so
+*.dll
+*.dylib
+*.lib
+*.exp
+Makefile*
+.qmake.stash
+moc_*
+qrc_*
+object_script.*

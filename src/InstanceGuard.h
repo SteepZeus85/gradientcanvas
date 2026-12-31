@@ -10,12 +10,16 @@
 |   frames made the lights flicker between two looks.       |
 |                                                           |
 |   A small owner file next to the settings file holds the  |
-|   owning window's token plus a heartbeat:                 |
+|   owning window's token, process id and a heartbeat:      |
 |     - the newest window claims ownership when it opens    |
 |     - every other window sees a foreign token and goes    |
 |       to standby (preview only, no device output)         |
-|     - if the owner closes or crashes, its heartbeat stops |
-|       and a standby window takes over automatically       |
+|     - a standby window only takes over when the owner's   |
+|       PROCESS is gone (closed or crashed), or after a     |
+|       very long silence. A late heartbeat alone is not    |
+|       enough: Windows can slow the timers of a hidden     |
+|       tray window, and taking over on that made control   |
+|       flip back and forth between windows (v1.2.2-1.2.4) |
 |                                                           |
 |   SPDX-License-Identifier: GPL-2.0-or-later               |
 \*---------------------------------------------------------*/
@@ -38,8 +42,10 @@ public:
     void    Release();                  /* give it up (on unload) */
     bool    IsOwner() const { return owner; }
 
-    static constexpr int HEARTBEAT_MS   = 500;
-    static constexpr int STALE_MS       = 3000;
+    static constexpr int HEARTBEAT_MS   = 1000;
+    static constexpr int STALE_MS       = 60000;    /* owner alive but silent this long */
+
+    static bool ProcessAlive(qint64 pid);
 
 signals:
     void    OwnershipChanged(bool is_owner);
@@ -48,6 +54,7 @@ private:
     void    Tick();
     bool    WriteOwnerFile();
     void    SetOwner(bool is_owner);
+    void    RemoveLeftoverTempFiles();
 
     QString path;
     QString token;

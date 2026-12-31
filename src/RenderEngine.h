@@ -25,6 +25,7 @@
 #include <QColor>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <condition_variable>
 #include <functional>
 #include <map>
@@ -133,6 +134,8 @@ public:
     \*-----------------------------------------------------*/
     double          LastOutputMs() const { return last_output_ms; }
     unsigned int    DroppedFrames() const { return dropped_frames; }
+    unsigned int    EchoTimeouts() const { return echo_timeouts; }
+    unsigned int    FlowControlOff() const { return flow_disabled; }
 
 signals:
     void            FrameRendered();
@@ -155,20 +158,43 @@ private:
     |   the queue grow forever: the lights fall further and |
     |   further behind and the animation crawls.            |
     |                                                       |
-    |   The service echoes every applied frame back to its  |
-    |   clients, so we count frames in flight and only send |
-    |   the next one when the device has caught up.         |
+    |   The service echoes applied frames back to clients,  |
+    |   MERGED per device (and possibly not every one), so  |
+    |   echoes can't simply be counted. But each echo       |
+    |   carries the colours the service just applied, and   |
+    |   OpenRGB copies them into the device's colour buffer |
+    |   before telling us. We fingerprint every frame we    |
+    |   send, so an echo tells us exactly which frame the   |
+    |   device has reached. At most MAX_IN_FLIGHT frames    |
+    |   are queued per device; a timeout learned from the   |
+    |   measured round trip covers lost echoes, and a       |
+    |   device whose echoes keep timing out has flow        |
+    |   control switched off.                               |
     \*-----------------------------------------------------*/
+    struct SentFrame
+    {
+        uint64_t    seq     = 0;
+        uint64_t    hash    = 0;
+        int64_t     sent_ns = 0;
+    };
     struct FlowState
     {
-        std::atomic<int>                pending     {0};    /* sent, not yet echoed */
+        RGBControllerInterface*         controller  = nullptr;
+        std::mutex                      ring_mutex;
+        SentFrame                       ring[32];           /* recent sends, ring_mutex */
+        std::atomic<uint64_t>           sent_seq    {0};
+        std::atomic<uint64_t>           acked_seq   {0};    /* newest frame echoed */
         std::atomic<bool>               seen_echo   {false};
         std::atomic<bool>               in_call     {false};/* inside our UpdateLEDs() */
         std::atomic<std::thread::id>    caller;
-        unsigned int                    sends       = 0;    /* output thread only */
-        std::chrono::steady_clock::time_point last_send{};  /* output thread only */
+        std::atomic<double>             rtt_ms      {0.0};  /* average send -> echo */
+        std::atomic<double>             timeout_score{0.0};
+        std::atomic<bool>               disabled    {false};
     };
-    static constexpr int MAX_IN_FLIGHT = 2;
+    static constexpr uint64_t MAX_IN_FLIGHT     = 2;
+    static constexpr double ECHO_TIMEOUT_MIN_MS = 60.0;
+    static constexpr double ECHO_TIMEOUT_MAX_MS = 1000.0;   /* never stall longer */
+    static uint64_t HashColors(RGBControllerInterface* c);
     static void     OnControllerUpdate(void* arg, unsigned int reason, void* controller);
     FlowState*      FlowFor(RGBControllerInterface* c);     /* bind_mutex held */
 
@@ -221,6 +247,8 @@ private:
     std::atomic<bool>                   reset_modes     {true};
     std::atomic<double>                 last_output_ms  {0.0};
     std::atomic<unsigned int>           dropped_frames  {0};
+    std::atomic<unsigned int>           echo_timeouts   {0};
+    std::atomic<unsigned int>           flow_disabled   {0};
 
     /*-----------------------------------------------------*\
     | FlowStates are never freed: OpenRGB may still be      |

@@ -119,7 +119,9 @@ bool RenderEngine::BindDevices(const std::function<std::vector<RGBControllerInte
             c->UnregisterUpdateCallback(fs);        /* never twice */
             c->RegisterUpdateCallback(&RenderEngine::OnControllerUpdate, fs);
         }
-        fs->pending = 0;
+        fs->acked_seq = fs->sent_seq.load();
+        fs->disabled  = false;
+        fs->timeout_score = 0.0;
         now_hooked.insert(c);
     }
     hooked.swap(now_hooked);
@@ -148,8 +150,23 @@ RenderEngine::FlowState* RenderEngine::FlowFor(RGBControllerInterface* c)
     if(!fs)
     {
         fs = new FlowState();       /* intentionally never freed, see header */
+        fs->controller = c;
     }
     return fs;
+}
+
+uint64_t RenderEngine::HashColors(RGBControllerInterface* c)
+{
+    /* FNV-1a over the whole colour buffer */
+    uint64_t        h      = 1469598103934665603ULL;
+    const RGBColor* colors = c ? c->GetColorsPointer() : nullptr;
+    unsigned int    count  = c ? c->GetLEDCount() : 0;
+
+    for(unsigned int i = 0; colors && i < count; i++)
+    {
+        h = (h ^ colors[i]) * 1099511628211ULL;
+    }
+    return h;
 }
 
 void RenderEngine::OnControllerUpdate(void* arg, unsigned int reason, void*)
@@ -171,10 +188,30 @@ void RenderEngine::OnControllerUpdate(void* arg, unsigned int reason, void*)
         return;
     }
 
-    fs->seen_echo = true;
-    int p = fs->pending.load();
-    while(p > 0 && !fs->pending.compare_exchange_weak(p, p - 1))
+    /*-----------------------------------------------------*\
+    | Which of our frames is the device showing now?        |
+    \*-----------------------------------------------------*/
+    uint64_t hash   = HashColors(fs->controller);
+    int64_t  now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch()).count();
+
+    std::lock_guard<std::mutex> lock(fs->ring_mutex);
+    uint64_t newest = fs->sent_seq.load();
+    for(uint64_t seq = newest; seq > 0 && seq + 32 > newest; seq--)
     {
+        const SentFrame& f = fs->ring[seq % 32];
+        if(f.seq == seq && f.hash == hash)
+        {
+            if(seq > fs->acked_seq.load())
+            {
+                fs->acked_seq = seq;
+                double rtt = (now_ns - f.sent_ns) / 1e6;
+                double avg = fs->rtt_ms.load();
+                fs->rtt_ms = (avg <= 0.0) ? rtt : avg * 0.8 + rtt * 0.2;
+            }
+            fs->seen_echo = true;
+            break;
+        }
     }
 }
 
@@ -413,25 +450,51 @@ void RenderEngine::WriteFrame(OutFrame& frame)
         }
 
         /*-------------------------------------------------*\
-        | Flow control: hold this device's frame while the  |
-        | service still has MAX_IN_FLIGHT of ours queued.   |
-        | Only once the device has echoed at least once, so |
+        | Flow control: skip this device's frame while the  |
+        | service hasn't echoed our last MAX_UNACKED. Only  |
+        | once the device has echoed at least once, so      |
         | devices without a service (or an older one that   |
         | doesn't echo) are never held back.                |
         \*-------------------------------------------------*/
-        FlowState* fs  = entry.second.front()->flow;
-        auto       now = std::chrono::steady_clock::now();
-        if(fs && fs->seen_echo)
+        FlowState* fs     = entry.second.front()->flow;
+        auto       now    = std::chrono::steady_clock::now();
+        int64_t    now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+        uint64_t   in_flight = fs ? fs->sent_seq.load() - fs->acked_seq.load() : 0;
+        if(fs && fs->seen_echo && !fs->disabled && in_flight >= MAX_IN_FLIGHT)
         {
-            if(fs->pending.load() >= MAX_IN_FLIGHT)
+            int64_t oldest_ns;
             {
-                if(now - fs->last_send < std::chrono::milliseconds(750))
-                {
-                    dropped_frames++;
-                    continue;
-                }
-                fs->pending = 0;    /* echo lost - don't stall forever */
+                std::lock_guard<std::mutex> lock(fs->ring_mutex);
+                uint64_t oldest = fs->acked_seq.load() + 1;
+                const SentFrame& f = fs->ring[oldest % 32];
+                oldest_ns = (f.seq == oldest) ? f.sent_ns : 0;
             }
+            double waited  = (now_ns - oldest_ns) / 1e6;
+            double timeout = std::clamp(fs->rtt_ms.load() * 3.0, ECHO_TIMEOUT_MIN_MS, ECHO_TIMEOUT_MAX_MS);
+
+            if(waited < timeout)
+            {
+                dropped_frames++;
+                continue;
+            }
+
+            /*---------------------------------------------*\
+            | No echo in time. If that keeps happening this |
+            | device doesn't echo reliably: stop waiting on |
+            | it (behaves exactly like before flow control) |
+            \*---------------------------------------------*/
+            echo_timeouts++;
+            fs->acked_seq = fs->sent_seq.load();   /* start afresh */
+            fs->timeout_score = fs->timeout_score.load() * 0.9 + 0.1;
+            if(fs->timeout_score.load() > 0.5)
+            {
+                fs->disabled = true;
+                flow_disabled++;
+            }
+        }
+        else if(fs)
+        {
+            fs->timeout_score = fs->timeout_score.load() * 0.9;
         }
 
         /*-------------------------------------------------*\
@@ -470,9 +533,12 @@ void RenderEngine::WriteFrame(OutFrame& frame)
         \*-------------------------------------------------*/
         if(fs)
         {
-            fs->pending++;
-            fs->sends++;
-            fs->last_send = now;
+            uint64_t seq = fs->sent_seq.load() + 1;
+            {
+                std::lock_guard<std::mutex> lock(fs->ring_mutex);
+                fs->ring[seq % 32] = SentFrame{seq, HashColors(c), now_ns};
+            }
+            fs->sent_seq  = seq;
             fs->caller    = std::this_thread::get_id();
             fs->in_call   = true;
         }
